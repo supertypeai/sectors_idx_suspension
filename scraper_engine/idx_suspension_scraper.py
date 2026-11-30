@@ -2,8 +2,7 @@ from datetime   import datetime
 
 from setup          import LOGGER
 from .api_requester import APIRequester
-from .extract       import (extract_announcement, general_imposition, parse_effective_date,
-                            parse_mass_list, parse_reason)
+from .extract       import extract_announcement, general_imposition, parse_mass_list, table_row
 
 import pandas as pd
 import json  
@@ -232,20 +231,29 @@ def clean_dataframe_payload(df: pd.DataFrame) -> pd.DataFrame:
     return df_clean
 
 
+MAX_ATTACHMENTS = 3          # a notice ships a cover letter plus the table; never crawl them all
+
+
 def run_general_suspensions(allowed_symbols: list[str], requester: APIRequester,
                             start_date: str, end_date: str, next_session=None
                             ) -> tuple[list[dict], list[dict]]:
     """Halts published as ordinary announcements inside [start_date, end_date].
 
     The suspension endpoint only carries a subset of IDX's notices; the rest are filed in
-    the general feed, where the decision lives in a table instead of a clause. The feed has
-    no date filter, so the window is applied to PublishDate here.
-    Returns (rows, unreadable): rows are ready for the L4 gate, unreadable lists notices
-    that were flagged as a halt but yielded nothing.
+    the general feed, where the halt sits in a table instead of a decision clause. The feed
+    has no date filter, so the window is applied to PublishDate here.
+
+    A notice ships up to three files and the table is not always the first one (some are a
+    cover letter naming an attachment), so the candidates are tried in order and the first
+    that yields rows wins. Returns (rows, unreadable): rows are ready for the L4 gate,
+    unreadable lists notices flagged as a halt that yielded nothing.
     """
     allowed = set(allowed_symbols)
     rows: list[dict] = []
     unreadable: list[dict] = []
+
+    def snippet(text: str) -> str:
+        return ' '.join((text or '').split())[:120]
 
     for item in requester.fetch_general_suspensions():
         published = str(item.get('PublishDate') or '')[:10]
@@ -258,10 +266,12 @@ def run_general_suspensions(allowed_symbols: list[str], requester: APIRequester,
             continue
 
         symbol = str(item.get('Code') or '').strip()
-        if not symbol:
+        # A multi-company tabular notice carries no Code on the feed item; its tickers live in
+        # the attachment's table, so read it as a mass list instead of skipping it.
+        mass_list = not symbol or symbol.startswith('>1')
+        if not mass_list and f'{symbol}.JK' not in allowed:
             continue
-        if f'{symbol}.JK' not in allowed:
-            continue
+        label = symbol or '>1'
 
         try:
             attachments = item.get('Attachments')
@@ -271,36 +281,81 @@ def run_general_suspensions(allowed_symbols: list[str], requester: APIRequester,
         except (TypeError, ValueError) as error:
             LOGGER.warning(f"general feed {symbol} {published}: bad attachments list ({error})")
             attachments = []
-        main = [a for a in attachments if str(a.get('IsAttachment')) == '0'] or attachments
-        pdf_url = (main[0].get('FullSavePath') if main else '') or item.get('PdfPath') or ''
-        if not pdf_url:
-            unreadable.append({'kode': symbol, 'announcement_date': published,
-                               'verdict': 'NO_PDF', 'detail': ''})
+
+        ordered = ([a for a in attachments if str(a.get('IsAttachment')) == '0']
+                   + [a for a in attachments if str(a.get('IsAttachment')) != '0'])
+        candidates, seen = [], set()
+        for path in [a.get('FullSavePath') or '' for a in ordered] + [item.get('PdfPath') or '']:
+            if path and path not in seen:
+                seen.add(path)
+                candidates.append(path)
+        if not candidates:
+            unreadable.append({'kode': label, 'symbol': label, 'announcement_date': published,
+                               'verdict': 'NO_PDF', 'detail': '', 'text_len': 0, 'snippet': ''})
             continue
 
-        try:
-            pdf_text = get_pdf_texts(requester, pdf_url)
+        notice_rows: list[dict] = []
+        row_misses: list[dict] = []          # per-ticker misses inside a mass table
+        attempts: list[dict] = []            # one entry per attachment that yielded nothing
+        for pdf_url in candidates[:MAX_ATTACHMENTS]:
+            try:
+                pdf_text = get_pdf_texts(requester, pdf_url)
+            except Exception as error:
+                LOGGER.error(f"general feed {label} {published}: {error}")
+                attempts.append({'kode': label, 'symbol': label, 'announcement_date': published,
+                                 'pdf_url': pdf_url, 'verdict': 'ERROR',
+                                 'detail': f'{type(error).__name__}', 'text_len': 0,
+                                 'snippet': ''})
+                continue
+
+            if mass_list:
+                codes = [code for code, _ in parse_mass_list(pdf_text) if f'{code}.JK' in allowed]
+                if not codes:
+                    attempts.append({'kode': '>1', 'symbol': '>1',
+                                     'announcement_date': published, 'pdf_url': pdf_url,
+                                     'verdict': 'PARSE_FAILED', 'detail': 'mass list without tickers',
+                                     'text_len': len(pdf_text or ''), 'snippet': snippet(pdf_text)})
+                    continue
+                known = set(codes)
+                for code in codes:
+                    date, reason, _evidence = table_row(pdf_text, f'{code}.JK', published, known)
+                    if date:
+                        notice_rows.append({'symbol': f'{code}.JK', 'suspension_date': date,
+                                            'reason': reason or 'Penghentian sementara perdagangan '
+                                                                'Efek (pengumuman Bursa)',
+                                            'raw_date': date, 'pdf_url': pdf_url})
+                    else:
+                        row_misses.append({'kode': code, 'symbol': code,
+                                           'announcement_date': published, 'pdf_url': pdf_url,
+                                           'verdict': 'NO_DATE', 'detail': 'mass row without date',
+                                           'text_len': len(pdf_text or ''),
+                                           'snippet': snippet(pdf_text)})
+                break                        # the table is the answer; other files are copies
+
             extraction = extract_announcement(pdf_text, symbol, published, allowed,
                                               next_session=next_session)
-        except Exception as error:
-            LOGGER.error(f"general feed {symbol} {published}: {error}")
-            unreadable.append({'kode': symbol, 'announcement_date': published,
-                               'verdict': 'ERROR', 'detail': f'{type(error).__name__}'})
-            continue
+            if extraction.verdict == 'OK_START' and extraction.rows:
+                notice_rows.extend({'symbol': r.symbol, 'suspension_date': r.suspension_date,
+                                    'reason': r.reason, 'raw_date': r.raw_date,
+                                    'pdf_url': pdf_url}
+                                   for r in extraction.rows if r.suspension_date)
+                break
+            attempts.append({'kode': label, 'symbol': label, 'announcement_date': published,
+                             'pdf_url': pdf_url, 'verdict': extraction.verdict,
+                             'detail': extraction.detail or '',
+                             'text_len': len(pdf_text or ''), 'snippet': snippet(pdf_text)})
+            if extraction.verdict in ('UNSUSPENSION', 'NON_EQUITY'):
+                break                        # a relief / non-equity notice: no table to look for
 
-        if extraction.verdict == 'OK_START':
-            rows.extend({'symbol': r.symbol, 'suspension_date': r.suspension_date,
-                         'reason': r.reason, 'raw_date': r.raw_date, 'pdf_url': pdf_url}
-                        for r in extraction.rows if r.suspension_date)
-        elif not extraction.rows:
-            unreadable.append({'kode': symbol, 'announcement_date': published,
-                               'verdict': extraction.verdict,
-                               'detail': extraction.detail or ''})
+        rows.extend(notice_rows)
+        if notice_rows:
+            unreadable.extend(row_misses)
+        else:
+            unreadable.extend(attempts[-1:])  # report the last file tried, not every copy
 
     if unreadable:
         LOGGER.error(f"{len(unreadable)} general-feed notice(s) not read: {unreadable[:3]}")
     return rows, unreadable
-
 
 def run_get_idx_suspension(allowed_symbols: list[str], requester: APIRequester,
                            next_session=None) -> pd.DataFrame | list:
@@ -358,11 +413,14 @@ def run_get_idx_suspension(allowed_symbols: list[str], requester: APIRequester,
                 and not extraction.rows)
             if unread:
                 unreadable.append({'kode': str(data.get('Kode')),
+                                   'symbol': str(data.get('Kode')),
                                    'announcement_date': announced or '',
                                    'pdf_url': root_pdf_url + pdf_url,
                                    'verdict': extraction.verdict,
                                    'detail': extraction.detail or '',
-                                   'tickers': len(extraction.rows)})
+                                   'tickers': len(extraction.rows),
+                                   'text_len': len(pdf_texts or ''),
+                                   'snippet': ' '.join((pdf_texts or '').split())[:120]})
 
             if extraction.verdict == 'OK_START':
                 final_payload.extend(

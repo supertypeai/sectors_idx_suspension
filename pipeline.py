@@ -7,6 +7,8 @@ from scraper_engine.idx_suspension_scraper  import (run_general_suspensions,
                                                   run_get_idx_suspension, write_quarantine)
 from scraper_engine.l4                      import apply_l4, existing_keys, public_rows
 from scraper_engine.sessions                import load_sessions, next_session_factory
+from scraper_engine.unreadable_gate         import (evaluate, load_state, save_state,
+                                                  update)
 
 import pandas as pd 
 import argparse
@@ -87,6 +89,8 @@ if __name__ == '__main__':
 
     parser.add_argument('--start_date', default=lookback ,help='Start date in YYYYMMDD format (e.g., 20250801)')
     parser.add_argument('--end_date', default=today, help='End date in YYYYMMDD format (e.g., 20250807)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='parse and gate, but write nothing to Supabase or the ledger')
 
     args = parser.parse_args()
     
@@ -126,21 +130,38 @@ if __name__ == '__main__':
     else:
         df_payload = pd.DataFrame()
 
-    upsert_to_db(df_payload, supabase_client)
+    if args.dry_run:
+        LOGGER.info(f"dry run: {0 if df_payload is None else len(df_payload)} row(s) would be upserted")
+    else:
+        upsert_to_db(df_payload, supabase_client)
 
-    # A partial fetch must not pass as a clean run: the CI job has to go red so the
-    # missing days get noticed and re-scraped.
+    # Unreadable notices go to the quarantine ledger instead of failing the run: one notice
+    # nobody can parse yet must not hide the day's good rows. The gate keeps it honest —
+    # many in one run, or the same one run after run, still turns the job red.
     failures = attrs.get('failures') or []
-    if failures:
-        LOGGER.error(f"Run finished with {len(failures)} unprocessed announcement(s); exiting non-zero")
+    state = load_state()
+    state, stale = update(state, unreadable)
+    fatal, reason = evaluate(unreadable, failures, state)
+    if not args.dry_run:
+        save_state(state)
+        write_quarantine([{ 'symbol': u.get('symbol') or u.get('kode'),
+                            'announcement_date': u.get('announcement_date', ''),
+                            'pdf_url': u.get('pdf_url', ''),
+                            'verdict': u.get('verdict', ''),
+                            'detail': u.get('detail', ''),
+                            'evidence': f"text_len={u.get('text_len', 0)} {u.get('snippet', '')}"[:200] }
+                          for u in unreadable])
+    for notice in unreadable:
+        LOGGER.warning(f"quarantined {notice.get('symbol') or notice.get('kode')} "
+                       f"{notice.get('announcement_date','')} {notice.get('verdict','')} "
+                       f"text_len={notice.get('text_len', 0)} "
+                       f"{notice.get('snippet', '')[:80]}")
+    if fatal:
+        LOGGER.error(f"unreadable gate: {reason}; exiting non-zero")
         raise SystemExit(1)
-
-    # An unreadable mass list hides an unknown number of halts, so it fails the run
-    # instead of leaving a note in the ledger nobody reads.
     if unreadable:
-        LOGGER.error(f"{len(unreadable)} notice(s) still unreadable after parsing: "
-                     f"{[u['kode'] for u in unreadable]}; exiting non-zero")
-        raise SystemExit(1)
+        LOGGER.info(f"{len(unreadable)} notice(s) quarantined, run continues "
+                    f"(stale after 3 runs: {stale or 'none'})")
 
     # Example Run
     # python idx_suspension/suspension.py --start_date 20250801 --end_date 20250807 

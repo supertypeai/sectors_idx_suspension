@@ -17,6 +17,7 @@ Dates are never invented: when the decision block cannot be read, the row is
 quarantined rather than dated from the announcement header.
 """
 import re
+from datetime import date
 
 from dataclasses import dataclass, field
 from typing import Callable
@@ -142,6 +143,9 @@ def decision_block(text: str) -> str:
     return flat[m.start():m.start() + 1500]
 
 
+def _day(iso: str):
+    return date.fromisoformat(iso)
+
 def _iso(year: str, month: str, day: str) -> str | None:
     number = MONTHS.get(month.lower())
     if not number:
@@ -197,7 +201,7 @@ GENERAL_IMPOSE = re.compile(r'penghentian sementara perdagangan|temporary (tradi
 GENERAL_RELIEF = re.compile(r'^\s*(pembukaan|pencabutan|lifting|opening)|hanya di pasar negosiasi',
                             re.I)
 GENERAL_NOISE = re.compile(r'rencana|realisasi|keterbukaan|laporan|perkembangan|pemulihan'
-                           r'|penyesuaian|permohonan|progress|pemberitahuan', re.I)
+                           r'|penyesuaian|perpanjangan|permohonan|progress|pemberitahuan', re.I)
 
 
 def general_imposition(title: str) -> bool:
@@ -211,58 +215,75 @@ def general_imposition(title: str) -> bool:
         GENERAL_RELIEF.search(title) or GENERAL_NOISE.search(title))
 
 
-def table_row(text: str, symbol: str) -> tuple[str | None, str | None, str | None]:
+def table_row(text: str, symbol: str, announced: str | None = None,
+              known_codes: set[str] | None = None) -> tuple[str | None, str | None, str | None]:
     """Date and cause from a tabular suspension notice (general announcement feed).
 
-    Those notices carry no decision clause: the exchange states the halt in a table whose
-    columns are "Kode Efek / Nama Emiten / Penyebab Suspensi / Tanggal Mulai Suspensi".
-    The PDF text puts each cell on its own line and often splits the date ("08 November"
-    / "2023"), so the ticker row is read cell by cell until a date appears.
+    These notices carry no decision clause: the exchange states the halt in a table whose
+    columns are "Kode Efek / Nama Emiten / Penyebab Suspensi / Tanggal Mulai Suspensi". The
+    PDF text puts each cell on its own line, so the row is read cell by cell:
+      * the date can be one cell, two ("08 November 2023") or three ("24" / "November" / "2026");
+      * one cell can hold two dates ("02 April 2026 24 September 2026"): the earlier one is a
+        previous halt or the letter date, so the candidate closest to `announced` wins
+        (falling back to the last one when `announced` is unknown);
+      * a line that is another known ticker starts the next company's row, which bounds the
+        window and keeps one row from leaking into the next (a company name can contain
+        four capitals such as "SMBC", so only real tickers may end the window).
 
-    Two heuristics carry this: the cause starts after the first "Tbk" cell (a notice
-    without one folds the company name into the reason) and the date must land within
-    TABLE_WINDOW cells (a longer table yields no row, which falls back to NO_DATE rather
-    than a guessed date). Returns (iso_date, reason, evidence) or (None, None, None).
+    Returns (iso_date, reason, evidence) or (None, None, None).
     """
     ticker = symbol.replace('.JK', '')
     lines = [' '.join(line.split()) for line in text.split('\n')]
     for index, line in enumerate(lines):
         if line != ticker:
             continue
-        window = lines[index + 1:index + TABLE_WINDOW]
+        window = []
+        for cell in lines[index + 1:index + 1 + TABLE_WINDOW]:
+            if known_codes and cell in known_codes:
+                break                      # next company's row
+            window.append(cell)
         name_end = next((i for i, cell in enumerate(window) if re.search(r'\bTbk\b', cell)), None)
         cause_from = (name_end + 1) if name_end is not None else 0
-        for offset, cell in enumerate(window):
-            pair = f'{cell} {window[offset + 1]}' if offset + 1 < len(window) else cell
-            numeric = TABLE_DATE_NUM.search(pair)
-            named = None if numeric else TABLE_DATE_ID.search(pair)
-            if not (numeric or named):
-                continue
-            if named:
-                iso = _iso(named.group(3), named.group(2), named.group(1))
-            else:
-                iso = _iso(numeric.group(3), str(int(numeric.group(2))), numeric.group(1))
-            if not iso:
-                continue
-            cells = [c for c in window[cause_from:offset] if not TABLE_SKIP_CELL.match(c)]
-            # The table wraps mid-word ("Kelangsunga" / "n Usaha"): glue single-character
-            # fragments back on so the stored reason reads as the PDF meant it.
-            joined = []
-            for cell in cells:
-                if joined and len(cell) <= 1:
-                    joined[-1] += cell
-                elif joined and re.match(r'^\S\s', cell):     # "n Usaha (Going Concern)"
-                    joined[-1] += cell[0]
-                    tail = cell[2:].strip()
-                    if tail:
-                        joined.append(tail)
-                else:
-                    joined.append(cell)
-            cause = ' '.join(joined)
-            reason = cause[:180].strip(' .;-') or None
-            return iso, reason, f'{ticker} table row, start {iso}'
-    return None, None, None
 
+        candidates: list[tuple[str, int]] = []
+        for offset in range(len(window)):
+            joined = ' '.join(window[offset:offset + 3])
+            for match in TABLE_DATE_ID.finditer(joined):
+                iso = _iso(match.group(3), match.group(2), match.group(1))
+                if iso:
+                    candidates.append((iso, offset))
+            for match in TABLE_DATE_NUM.finditer(joined):
+                iso = _iso(match.group(3), str(int(match.group(2))), match.group(1))
+                if iso:
+                    candidates.append((iso, offset))
+        if not candidates:
+            continue
+        if announced:
+            iso, offset = min(candidates, key=lambda c: abs((_day(c[0]) - _day(announced)).days))
+        else:
+            iso, offset = candidates[-1]
+
+        cells = [c for c in window[cause_from:offset] if not TABLE_SKIP_CELL.match(c)]
+        # The table wraps mid-word ("Kelangsunga" / "n Usaha"): glue single-character
+        # fragments back on so the stored reason reads as the PDF meant it.
+        joined_cells: list[str] = []
+        for cell in cells:
+            if joined_cells and len(cell) <= 1:
+                joined_cells[-1] += cell
+            elif joined_cells and re.match(r'^\S\s', cell):     # "n Usaha (Going Concern)"
+                joined_cells[-1] += cell[0]
+                tail = cell[2:].strip()
+                if tail:
+                    joined_cells.append(tail)
+            else:
+                joined_cells.append(cell)
+        cause = ' '.join(joined_cells)
+        # Letter references and date fragments are not a cause.
+        cause = re.sub(r'\bPeng-[A-Z/0-9-]+|[0-9]{5}/BEI\.\S*|\b\d{1,2}\s+[A-Za-z]+\s+\d{4}\b', ' ', cause)
+        cause = re.sub(r'\s{2,}', ' ', cause).strip(' .,;-')
+        reason = cause[:180].strip(' .;-') or None
+        return iso, reason, f'{ticker} table row, start {iso}'
+    return None, None, None
 
 def parse_reason(text: str, symbol: str) -> tuple[str | None, str | None, str | None]:
     """(reason text, family, matched phrase). Title text is never used."""
@@ -351,8 +372,9 @@ def extract_announcement(text: str, kode: str, announced: str | None,
         return Extraction('UNSUSPENSION', detail='first clause opens a suspension')
 
     symbol_for_table = f'{kode}.JK'
+    known = {c.replace('.JK', '') for c in allowed_symbols}
     table_date, table_reason, table_evidence = (None, None, None) if multi else table_row(
-        text, symbol_for_table)
+        text, symbol_for_table, announced, known)
 
     raw_date, evidence, kind = parse_effective_date(text, announced, None)
     if kind == 'unresolved' and next_session:
